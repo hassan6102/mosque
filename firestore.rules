@@ -1,0 +1,136 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- دوال الصلاحيات ----------
+    function signedIn() { return request.auth != null; }
+    function adminPath() { return /databases/$(database)/documents/admins/$(request.auth.uid); }
+    function isActiveAdmin() {
+      return signedIn() && exists(adminPath()) && get(adminPath()).data.active == true;
+    }
+    function isSuper() { return isActiveAdmin() && get(adminPath()).data.role == 'super_admin'; }
+    // المدير العام يملك كل الصلاحيات؛ المشرف (editor) يملك الأقسام الممنوحة له فقط.
+    function can(section) {
+      return isSuper() || (isActiveAdmin() && get(adminPath()).data.role == 'editor'
+        && section in get(adminPath()).data.permissions);
+    }
+    function validPerms(p) {
+      return p is list && p.hasOnly(['cases','donations','projects','sheikhs','mosques','events','lectures',
+        'library','requests','volunteers','pages','contact','settings']);
+    }
+    function str(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
+
+    // ---------- الحسابات الإدارية (حماية تصعيد الصلاحيات) ----------
+    match /admins/{uid} {
+      // يقرأ المستخدم مستنده فقط، والمدير العام يقرأ الكل.
+      allow get: if signedIn() && (request.auth.uid == uid || isSuper());
+      allow list: if isSuper();
+
+      // المدير العام فقط ينشئ مشرفًا بدور editor حصرًا. لا يمكن إنشاء super_admin من العميل.
+      allow create: if isSuper()
+        && uid != request.auth.uid
+        && request.resource.data.keys().hasOnly(['email','name','role','active','permissions','createdAt','createdBy'])
+        && request.resource.data.role == 'editor'
+        && request.resource.data.active is bool
+        && str(request.resource.data.email, 5, 150)
+        && str(request.resource.data.name, 2, 100)
+        && validPerms(request.resource.data.permissions)
+        && request.resource.data.createdBy == request.auth.uid;
+
+      // تعديل المشرفين (editor) فقط، وفي حقول محددة، ولا يمكن تغيير الدور أو تعديل حساب المدير العام.
+      allow update: if isSuper()
+        && resource.data.role == 'editor'
+        && request.resource.data.role == 'editor'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','active','permissions','updatedAt'])
+        && validPerms(request.resource.data.permissions);
+
+      allow delete: if isSuper() && resource.data.role == 'editor';
+    }
+
+    // ---------- محتوى عام: قراءة المنشور فقط، والكتابة بالصلاحية ----------
+    match /mosques/{id} {
+      allow read: if true;
+      allow write: if can('mosques');
+    }
+    match /sheikhs/{id} {
+      allow read: if resource.data.published == true || can('sheikhs');
+      allow write: if can('sheikhs');
+    }
+    match /events/{id} {
+      allow read: if resource.data.published == true || can('events');
+      allow write: if can('events');
+    }
+    match /lectures/{id} {
+      allow read: if resource.data.published == true || can('lectures');
+      allow write: if can('lectures');
+    }
+    match /cases/{id} {
+      allow read: if resource.data.published == true || can('cases');
+      allow write: if can('cases');
+    }
+    match /charity_projects/{id} {
+      allow read: if resource.data.published == true || can('projects');
+      allow write: if can('projects');
+    }
+    match /islamic_library/{id} {
+      allow read: if resource.data.published == true || can('library');
+      allow write: if can('library');
+    }
+    match /pages/{id} {
+      allow read: if resource.data.published == true || can('pages');
+      allow write: if can('pages');
+    }
+    match /donation_methods/{id} {
+      allow read: if resource.data.active == true || can('donations');
+      allow write: if can('donations');
+    }
+
+    // ---------- إعدادات الموقع ----------
+    match /site_settings/contact {
+      allow read: if true;
+      allow write: if can('contact');
+    }
+    match /site_settings/{doc} {
+      allow read: if true;
+      allow write: if doc == 'main' && can('settings');
+    }
+
+    // ---------- نماذج الزوار: إنشاء فقط مع تحقق صارم، والقراءة للإدارة ----------
+    match /assistance_requests/{id} {
+      allow create: if request.resource.data.keys().hasOnly(
+          ['name','phone','governorate','area','helpType','description','details','status','createdAt'])
+        && request.resource.data.keys().hasAll(
+          ['name','phone','governorate','area','helpType','description','status','createdAt'])
+        && str(request.resource.data.name, 2, 100)
+        && str(request.resource.data.phone, 8, 20)
+        && str(request.resource.data.governorate, 2, 50)
+        && str(request.resource.data.area, 2, 100)
+        && str(request.resource.data.helpType, 2, 80)
+        && str(request.resource.data.description, 10, 2000)
+        && (!('details' in request.resource.data) || str(request.resource.data.details, 0, 2000))
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt == request.time;
+      allow read, update, delete: if can('requests');
+    }
+
+    match /volunteers/{id} {
+      allow create: if request.resource.data.keys().hasOnly(
+          ['name','phone','field','governorate','area','bio','status','createdAt'])
+        && request.resource.data.keys().hasAll(
+          ['name','phone','field','governorate','area','status','createdAt'])
+        && str(request.resource.data.name, 2, 100)
+        && str(request.resource.data.phone, 8, 20)
+        && str(request.resource.data.field, 2, 80)
+        && str(request.resource.data.governorate, 2, 50)
+        && str(request.resource.data.area, 2, 100)
+        && (!('bio' in request.resource.data) || str(request.resource.data.bio, 0, 1000))
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt == request.time;
+      allow read, update, delete: if can('volunteers');
+    }
+
+    // أي مسار آخر مرفوض.
+    match /{document=**} { allow read, write: if false; }
+  }
+}
